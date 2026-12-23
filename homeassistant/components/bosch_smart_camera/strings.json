@@ -28,6 +28,9 @@
       }
     },
     "number": {
+      "motion_light_sensitivity": {
+        "name": "Motion light sensitivity"
+      },
       "speaker_level": {
         "name": "Speaker level"
       }
@@ -61,6 +64,9 @@
     "cannot_connect": {
       "message": "Unable to fetch the cameras from Bosch."
     },
+    "invalid_motion_light_sensitivity": {
+      "message": "The motion light sensitivity must be a number between 1 and 5."
+    },
     "invalid_speaker_level": {
       "message": "The speaker level must be a number between 0 and 100."
     },
@@ -69,6 +75,9 @@
     },
     "motion_detection_failed": {
       "message": "Unable to change the motion detection at Bosch."
+    },
+    "motion_light_sensitivity_failed": {
+      "message": "Unable to change the motion light sensitivity at Bosch."
     },
     "notifications_failed": {
       "message": "Unable to change the notifications at Bosch."

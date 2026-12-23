@@ -18,7 +18,12 @@ from bosch_shc_camera_client.cameras import (
 )
 from bosch_shc_camera_client.client import BoschCameraClient
 from bosch_shc_camera_client.cloud import cloud_set_camera_light
-from bosch_shc_camera_client.settings import AudioSettings
+from bosch_shc_camera_client.settings import (
+    AudioSettings,
+    MotionLighting,
+    get_motion_lighting,
+    set_motion_light_sensitivity,
+)
 from bosch_shc_camera_client.states import (
     CameraAccountStates,
     FirmwareStatus,
@@ -87,6 +92,9 @@ class BoschCameraCoordinator(DataUpdateCoordinator[dict[str, Camera]]):
         self.audio_settings: dict[str, AudioSettings] = {}
         self._audio_writes: defaultdict[str, int] = defaultdict(int)
         self._audio_unreachable: set[str] = set()
+        self.motion_lighting: dict[str, MotionLighting] = {}
+        self._lighting_writes: defaultdict[str, int] = defaultdict(int)
+        self._lighting_unreachable: set[str] = set()
         self.motion_states: dict[str, bool] = {}
         self._motion_writes: defaultdict[str, int] = defaultdict(int)
         self._motion_unreachable: set[str] = set()
@@ -150,6 +158,7 @@ class BoschCameraCoordinator(DataUpdateCoordinator[dict[str, Camera]]):
         data = {camera.id: camera for camera in cameras}
         await self._async_update_audio_settings(cameras)
         await self._async_update_light_states(cameras)
+        await self._async_update_motion_lighting(cameras)
         await self._async_update_motion_states(cameras)
         for camera_id in self._snapshots.keys() - data.keys():
             del self._snapshots[camera_id]
@@ -373,6 +382,80 @@ class BoschCameraCoordinator(DataUpdateCoordinator[dict[str, Camera]]):
             None, None, None, {}
         )
         self.audio_settings[camera_id] = replace(known, speaker_level=level)
+        self.async_update_listeners()
+
+    async def _async_update_motion_lighting(self, cameras: list[Camera]) -> None:
+        """Poll the motion light of each Eyes Outdoor II, isolating failures."""
+        # Forget removed cameras so a camera that comes back is logged again.
+        listed = {camera.id for camera in cameras}
+        self._lighting_unreachable &= listed
+        for camera_id in self._lighting_writes.keys() - listed:
+            del self._lighting_writes[camera_id]
+        polled: dict[str, tuple[int, MotionLighting | None]] = {}
+        for camera in cameras:
+            if camera.model is not CameraModel.EYES_OUTDOOR_II:
+                continue
+            writes = self._lighting_writes[camera.id]
+            try:
+                lighting = await get_motion_lighting(
+                    async_get_clientsession(self.hass),
+                    await self._async_get_token(),
+                    camera.id,
+                )
+            except BoschCameraAuthError as err:
+                raise ConfigEntryAuthFailed(
+                    translation_domain=DOMAIN, translation_key="auth_failed"
+                ) from err
+            except BoschCameraConnectionError, BoschCameraInvalidResponseError:
+                if camera.id not in self._lighting_unreachable:
+                    self._lighting_unreachable.add(camera.id)
+                    _LOGGER.info("The motion light of %s is unreachable", camera.title)
+                _LOGGER.debug("Unable to read the motion light", exc_info=True)
+                lighting = None
+            else:
+                if camera.id in self._lighting_unreachable:
+                    self._lighting_unreachable.discard(camera.id)
+                    _LOGGER.info(
+                        "The motion light of %s is reachable again", camera.title
+                    )
+            polled[camera.id] = (writes, lighting)
+        # A write that finished while polling makes the polled state outdated,
+        # also for cameras polled before the write.
+        current: dict[str, MotionLighting] = {}
+        for camera_id, (writes, lighting) in polled.items():
+            if writes != self._lighting_writes[camera_id]:
+                lighting = self.motion_lighting.get(camera_id)
+            if lighting is not None:
+                current[camera_id] = lighting
+        self.motion_lighting = current
+
+    async def async_set_motion_light_sensitivity(
+        self, camera_id: str, sensitivity: int
+    ) -> None:
+        """Set the motion light sensitivity of a camera and update the cache."""
+        try:
+            await set_motion_light_sensitivity(
+                async_get_clientsession(self.hass),
+                await self._async_get_token(),
+                camera_id,
+                sensitivity,
+            )
+        except BoschCameraAuthError as err:
+            self.config_entry.async_start_reauth_if_available(self.hass)
+            raise HomeAssistantError(
+                translation_domain=DOMAIN, translation_key="auth_failed"
+            ) from err
+        except (BoschCameraConnectionError, BoschCameraInvalidResponseError) as err:
+            raise HomeAssistantError(
+                translation_domain=DOMAIN,
+                translation_key="motion_light_sensitivity_failed",
+            ) from err
+        # The camera may have been removed while the write was running.
+        if camera_id not in self.data:
+            return
+        self._lighting_writes[camera_id] += 1
+        known = self.motion_lighting.get(camera_id) or MotionLighting(None, {})
+        self.motion_lighting[camera_id] = replace(known, sensitivity=sensitivity)
         self.async_update_listeners()
 
     async def async_set_privacy_mode(self, camera_id: str, enabled: bool) -> None:
