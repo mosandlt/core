@@ -50,8 +50,12 @@ rules:
   # Gold
   devices: done
   diagnostics: done
-  discovery-update-info: todo
-  discovery: todo
+  discovery-update-info:
+    status: exempt
+    comment: The cameras are reached through the Bosch cloud account, not found on the network.
+  discovery:
+    status: exempt
+    comment: The cameras are reached through the Bosch cloud account, not found on the network.
   docs-data-update: todo
   docs-examples: todo
   docs-known-limitations: todo
