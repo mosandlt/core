@@ -150,6 +150,17 @@ def mock_get_wifi_info() -> Generator[AsyncMock]:
         yield mock
 
 
+@pytest.fixture(autouse=True)
+def mock_get_ambient_light() -> Generator[AsyncMock]:
+    """Mock the ambient light level of the library."""
+    with patch(
+        "homeassistant.components.bosch_smart_camera.coordinator.get_ambient_light_sensor_level",
+        autospec=True,
+        return_value=0.42,
+    ) as mock:
+        yield mock
+
+
 @pytest.fixture
 def mock_set_notifications() -> Generator[AsyncMock]:
     """Mock the notifications write of the library."""

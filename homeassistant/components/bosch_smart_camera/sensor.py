@@ -1,5 +1,7 @@
 """Sensor platform for the Bosch Smart Camera integration."""
 
+from collections.abc import Callable
+from dataclasses import dataclass
 from typing import override
 
 from homeassistant.components.sensor import (
@@ -14,17 +16,36 @@ from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import DOMAIN
-from .coordinator import BoschCameraConfigEntry, BoschWifiCoordinator
+from .coordinator import BoschCameraConfigEntry, BoschSensorCoordinator
 
 PARALLEL_UPDATES = 0
 
-WIFI_SIGNAL_STRENGTH = SensorEntityDescription(
-    key="wifi_signal_strength",
-    translation_key="wifi_signal_strength",
-    entity_category=EntityCategory.DIAGNOSTIC,
-    entity_registry_enabled_default=False,
-    native_unit_of_measurement=PERCENTAGE,
-    state_class=SensorStateClass.MEASUREMENT,
+
+@dataclass(frozen=True, kw_only=True)
+class BoschSensorDescription(SensorEntityDescription):
+    """Describe a camera sensor."""
+
+    value_fn: Callable[[float], float]
+
+
+SENSORS = (
+    BoschSensorDescription(
+        key="wifi_signal_strength",
+        translation_key="wifi_signal_strength",
+        entity_category=EntityCategory.DIAGNOSTIC,
+        entity_registry_enabled_default=False,
+        native_unit_of_measurement=PERCENTAGE,
+        state_class=SensorStateClass.MEASUREMENT,
+        value_fn=int,
+    ),
+    BoschSensorDescription(
+        key="ambient_light",
+        translation_key="ambient_light",
+        native_unit_of_measurement=PERCENTAGE,
+        state_class=SensorStateClass.MEASUREMENT,
+        # The camera reports the level as a fraction of 1.
+        value_fn=lambda level: round(level * 100),
+    ),
 )
 
 
@@ -35,7 +56,7 @@ async def async_setup_entry(
 ) -> None:
     """Set up the sensors of the cameras."""
     cameras = entry.runtime_data
-    coordinator = BoschWifiCoordinator(hass, entry, cameras)
+    coordinator = BoschSensorCoordinator(hass, entry, cameras)
     await coordinator.async_refresh()
     known: set[str] = set()
 
@@ -46,27 +67,33 @@ async def async_setup_entry(
         new = set(cameras.data) - known
         known.update(new)
         async_add_entities(
-            BoschWifiSensor(coordinator, camera_id, cameras.data[camera_id].title)
+            BoschSensor(coordinator, camera_id, cameras.data[camera_id].title, desc)
             for camera_id in new
+            for desc in SENSORS
         )
 
     entry.async_on_unload(cameras.async_add_listener(_add_new_sensors))
     _add_new_sensors()
 
 
-class BoschWifiSensor(CoordinatorEntity[BoschWifiCoordinator], SensorEntity):
-    """The Wi-Fi signal strength of a camera."""
+class BoschSensor(CoordinatorEntity[BoschSensorCoordinator], SensorEntity):
+    """A sensor reading of a camera."""
 
     _attr_has_entity_name = True
-    entity_description = WIFI_SIGNAL_STRENGTH
+    entity_description: BoschSensorDescription
 
     def __init__(
-        self, coordinator: BoschWifiCoordinator, camera_id: str, title: str
+        self,
+        coordinator: BoschSensorCoordinator,
+        camera_id: str,
+        title: str,
+        description: BoschSensorDescription,
     ) -> None:
         """Initialize the sensor."""
-        super().__init__(coordinator, camera_id)
+        super().__init__(coordinator, (camera_id, description.key))
+        self.entity_description = description
         self._camera_id = camera_id
-        self._attr_unique_id = f"{camera_id}_{self.entity_description.key}"
+        self._attr_unique_id = f"{camera_id}_{description.key}"
         self._attr_device_info = DeviceInfo(
             identifiers={(DOMAIN, camera_id)}, manufacturer="Bosch", name=title
         )
@@ -74,11 +101,16 @@ class BoschWifiSensor(CoordinatorEntity[BoschWifiCoordinator], SensorEntity):
     @property
     @override
     def available(self) -> bool:
-        """Return whether the last poll returned a value for this camera."""
-        return super().available and self._camera_id in self.coordinator.data
+        """Return whether the last poll returned a value for this sensor."""
+        return (
+            super().available
+            and self.entity_description.key
+            in self.coordinator.data.get(self._camera_id, {})
+        )
 
     @property
     @override
-    def native_value(self) -> int | None:
-        """Return the signal strength in percent."""
-        return self.coordinator.data.get(self._camera_id)
+    def native_value(self) -> float | None:
+        """Return the reading."""
+        value = self.coordinator.data[self._camera_id][self.entity_description.key]
+        return None if value is None else self.entity_description.value_fn(value)

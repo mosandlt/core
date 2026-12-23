@@ -19,7 +19,7 @@ from pytest_homeassistant.common import (
 )
 from syrupy.assertion import SnapshotAssertion
 
-from homeassistant.components.bosch_smart_camera.coordinator import WIFI_SCAN_INTERVAL
+from homeassistant.components.bosch_smart_camera.coordinator import SENSOR_SCAN_INTERVAL
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.const import STATE_UNAVAILABLE, STATE_UNKNOWN, Platform
 from homeassistant.core import HomeAssistant
@@ -76,7 +76,7 @@ async def test_value_updates(
     assert mock_get_wifi_info.await_args.args[1:] == ("fake-access-token", CAMERA_ID)
 
     mock_get_wifi_info.return_value = WifiInfo(signal_strength=None)
-    freezer.tick(WIFI_SCAN_INTERVAL)
+    freezer.tick(SENSOR_SCAN_INTERVAL)
     async_fire_time_changed(hass)
     await hass.async_block_till_done()
 
@@ -98,13 +98,13 @@ async def test_update_failure_makes_sensor_unavailable(
     await setup_integration(hass, mock_config_entry)
 
     mock_get_wifi_info.side_effect = error
-    freezer.tick(WIFI_SCAN_INTERVAL)
+    freezer.tick(SENSOR_SCAN_INTERVAL)
     async_fire_time_changed(hass)
     await hass.async_block_till_done()
     assert hass.states.get(ENTITY_ID).state == STATE_UNAVAILABLE
 
     mock_get_wifi_info.side_effect = None
-    freezer.tick(WIFI_SCAN_INTERVAL)
+    freezer.tick(SENSOR_SCAN_INTERVAL)
     async_fire_time_changed(hass)
     await hass.async_block_till_done()
     assert hass.states.get(ENTITY_ID).state == "72"
@@ -126,7 +126,7 @@ async def test_first_refresh_failure_keeps_setup_alive(
     assert hass.states.get(ENTITY_ID).state == STATE_UNAVAILABLE
 
     mock_get_wifi_info.side_effect = None
-    freezer.tick(WIFI_SCAN_INTERVAL)
+    freezer.tick(SENSOR_SCAN_INTERVAL)
     async_fire_time_changed(hass)
     await hass.async_block_till_done()
     assert hass.states.get(ENTITY_ID).state == "72"
@@ -172,7 +172,7 @@ async def test_only_cameras_with_enabled_sensor_are_polled(
     await setup_integration(hass, mock_config_entry)
     mock_get_wifi_info.reset_mock()
 
-    freezer.tick(WIFI_SCAN_INTERVAL)
+    freezer.tick(SENSOR_SCAN_INTERVAL)
     async_fire_time_changed(hass)
     await hass.async_block_till_done()
 
@@ -194,7 +194,7 @@ async def test_camera_added_and_removed(
     freezer.tick(timedelta(minutes=5))
     async_fire_time_changed(hass)
     await hass.async_block_till_done()
-    freezer.tick(WIFI_SCAN_INTERVAL)
+    freezer.tick(SENSOR_SCAN_INTERVAL)
     async_fire_time_changed(hass)
     await hass.async_block_till_done()
     assert hass.states.get("sensor.hall_wi_fi_signal_strength").state == "72"
@@ -230,3 +230,62 @@ async def test_failing_camera_does_not_affect_others(
 
     assert hass.states.get(ENTITY_ID).state == STATE_UNAVAILABLE
     assert hass.states.get("sensor.hall_wi_fi_signal_strength").state == "55"
+
+
+AMBIENT_ID = "sensor.garden_ambient_light"
+
+
+async def test_ambient_light(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_get_ambient_light: AsyncMock,
+    freezer: FrozenDateTimeFactory,
+) -> None:
+    """Test the ambient light is reported in percent and may be unknown."""
+    await setup_integration(hass, mock_config_entry)
+    assert hass.states.get(AMBIENT_ID).state == "42"
+    assert mock_get_ambient_light.await_args.args[1:] == (
+        "fake-access-token",
+        CAMERA_ID,
+    )
+
+    mock_get_ambient_light.return_value = None
+    freezer.tick(SENSOR_SCAN_INTERVAL)
+    async_fire_time_changed(hass)
+    await hass.async_block_till_done()
+    assert hass.states.get(AMBIENT_ID).state == STATE_UNKNOWN
+
+
+@pytest.mark.usefixtures("entity_registry_enabled_by_default")
+@pytest.mark.parametrize(
+    "error", [BoschCameraConnectionError, BoschCameraInvalidResponseError]
+)
+async def test_ambient_light_failure_is_isolated(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_get_ambient_light: AsyncMock,
+    error: type[Exception],
+) -> None:
+    """Test a failing light reading leaves the Wi-Fi sensor available."""
+    mock_get_ambient_light.side_effect = error
+
+    await setup_integration(hass, mock_config_entry)
+
+    assert hass.states.get(AMBIENT_ID).state == STATE_UNAVAILABLE
+    assert hass.states.get(ENTITY_ID).state == "72"
+
+
+async def test_ambient_light_auth_error_starts_reauth(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_get_ambient_light: AsyncMock,
+) -> None:
+    """Test a rejected token on the light reading asks to sign in again."""
+    mock_get_ambient_light.side_effect = BoschCameraAuthError
+
+    with patch.object(
+        mock_config_entry, "async_start_reauth_if_available"
+    ) as mock_start_reauth:
+        await setup_integration(hass, mock_config_entry)
+
+    assert mock_start_reauth.called

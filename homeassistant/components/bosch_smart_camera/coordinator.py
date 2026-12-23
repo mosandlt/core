@@ -8,6 +8,7 @@ import logging
 import time
 from typing import override
 
+import aiohttp
 from bosch_shc_camera_client.actions import soft_reset
 from bosch_shc_camera_client.cameras import (
     BoschCameraAuthError,
@@ -18,7 +19,10 @@ from bosch_shc_camera_client.cameras import (
 )
 from bosch_shc_camera_client.client import BoschCameraClient
 from bosch_shc_camera_client.cloud import cloud_set_camera_light
-from bosch_shc_camera_client.settings import AudioSettings
+from bosch_shc_camera_client.settings import (
+    AudioSettings,
+    get_ambient_light_sensor_level,
+)
 from bosch_shc_camera_client.states import (
     CameraAccountStates,
     FirmwareStatus,
@@ -50,8 +54,8 @@ SCAN_INTERVAL = timedelta(minutes=5)
 # Firmware updates are rolled out over days.
 FIRMWARE_SCAN_INTERVAL = timedelta(hours=6)
 
-# The signal strength fluctuates, but a diagnostic value needs no tight polling.
-WIFI_SCAN_INTERVAL = timedelta(minutes=10)
+# Signal and light level fluctuate, but neither needs tight polling.
+SENSOR_SCAN_INTERVAL = timedelta(minutes=10)
 
 # Dashboards request the image often, but the latest event rarely changes.
 SNAPSHOT_TTL = 60
@@ -492,8 +496,8 @@ class BoschCameraCoordinator(DataUpdateCoordinator[dict[str, Camera]]):
                 )
 
 
-class BoschWifiCoordinator(DataUpdateCoordinator[dict[str, int | None]]):
-    """Fetch the Wi-Fi signal strength of every camera."""
+class BoschSensorCoordinator(DataUpdateCoordinator[dict[str, dict[str, float | None]]]):
+    """Fetch the sensor readings of every camera, keyed by sensor key."""
 
     config_entry: BoschCameraConfigEntry
 
@@ -508,38 +512,54 @@ class BoschWifiCoordinator(DataUpdateCoordinator[dict[str, int | None]]):
             hass,
             _LOGGER,
             config_entry=config_entry,
-            name=f"{DOMAIN}_wifi",
-            update_interval=WIFI_SCAN_INTERVAL,
+            name=f"{DOMAIN}_sensors",
+            update_interval=SENSOR_SCAN_INTERVAL,
         )
         self._cameras = cameras
 
     @override
-    async def _async_update_data(self) -> dict[str, int | None]:
-        """Fetch the signal strength of each camera."""
+    async def _async_update_data(self) -> dict[str, dict[str, float | None]]:
+        """Fetch the readings each camera has an enabled sensor for."""
         token = await self._cameras.async_get_access_token()
         session = async_get_clientsession(self.hass)
-        data: dict[str, int | None] = {}
+        data: dict[str, dict[str, float | None]] = {}
         # The first poll runs before any entity exists; later ones only fetch
-        # cameras that have an enabled sensor.
+        # what an enabled sensor listens to.
         subscribed = set(self.async_contexts())
-        camera_ids = [
-            camera_id
-            for camera_id in self._cameras.data
-            if self.data is None or camera_id in subscribed
-        ]
-        for camera_id in camera_ids:
-            try:
-                info = await get_wifi_info(session, token, camera_id)
-            except BoschCameraAuthError as err:
-                raise ConfigEntryAuthFailed(
-                    translation_domain=DOMAIN, translation_key="auth_failed"
-                ) from err
-            except BoschCameraConnectionError, BoschCameraInvalidResponseError:
-                # One failing camera must not hide the others; it stays unavailable.
-                _LOGGER.debug("Wi-Fi info of camera %s unavailable", camera_id)
-                continue
-            data[camera_id] = info.signal_strength
+        for camera_id in self._cameras.data:
+            readings: dict[str, float | None] = {}
+            for key, fetch in (
+                ("wifi_signal_strength", self._fetch_wifi),
+                ("ambient_light", self._fetch_ambient_light),
+            ):
+                if self.data is not None and (camera_id, key) not in subscribed:
+                    continue
+                try:
+                    readings[key] = await fetch(session, token, camera_id)
+                except BoschCameraAuthError as err:
+                    raise ConfigEntryAuthFailed(
+                        translation_domain=DOMAIN, translation_key="auth_failed"
+                    ) from err
+                except BoschCameraConnectionError, BoschCameraInvalidResponseError:
+                    # One failing reading must not hide the others.
+                    _LOGGER.debug("%s of camera %s unavailable", key, camera_id)
+            if readings:
+                data[camera_id] = readings
         return data
+
+    @staticmethod
+    async def _fetch_wifi(
+        session: aiohttp.ClientSession, token: str, camera_id: str
+    ) -> float | None:
+        """Fetch the Wi-Fi signal strength."""
+        return (await get_wifi_info(session, token, camera_id)).signal_strength
+
+    @staticmethod
+    async def _fetch_ambient_light(
+        session: aiohttp.ClientSession, token: str, camera_id: str
+    ) -> float | None:
+        """Fetch the ambient light level."""
+        return await get_ambient_light_sensor_level(session, token, camera_id)
 
 
 class BoschFirmwareCoordinator(DataUpdateCoordinator[dict[str, FirmwareStatus]]):
