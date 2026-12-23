@@ -22,6 +22,7 @@ async def async_setup_entry(
     """Set up the switches of the cameras."""
     coordinator = entry.runtime_data
     known: set[str] = set()
+    known_intrusion: set[str] = set()
 
     @callback
     def _add_new_cameras() -> None:
@@ -29,7 +30,10 @@ async def async_setup_entry(
         known.intersection_update(coordinator.data)
         new = set(coordinator.data) - known
         known.update(new)
-        async_add_entities(
+        known_intrusion.intersection_update(coordinator.data)
+        new_intrusion = set(coordinator.intrusion_states) - known_intrusion
+        known_intrusion.update(new_intrusion)
+        entities: list[SwitchEntity] = [
             switch(coordinator, camera_id)
             for camera_id in new
             for switch in (
@@ -37,7 +41,12 @@ async def async_setup_entry(
                 BoschNotificationsSwitch,
                 BoschMotionDetectionSwitch,
             )
+        ]
+        entities.extend(
+            BoschIntrusionDetectionSwitch(coordinator, camera_id)
+            for camera_id in new_intrusion
         )
+        async_add_entities(entities)
 
     entry.async_on_unload(coordinator.async_add_listener(_add_new_cameras))
     _add_new_cameras()
@@ -161,3 +170,41 @@ class BoschMotionDetectionSwitch(BoschCameraEntity, SwitchEntity):
     async def async_turn_off(self, **kwargs: Any) -> None:
         """Turn the motion detection off."""
         await self.coordinator.async_set_motion_detection(self._camera_id, False)
+
+
+class BoschIntrusionDetectionSwitch(BoschCameraEntity, SwitchEntity):
+    """Intrusion detection of a camera."""
+
+    _attr_entity_category = EntityCategory.CONFIG
+    _attr_translation_key = "intrusion_detection"
+
+    def __init__(self, coordinator: BoschCameraCoordinator, camera_id: str) -> None:
+        """Initialize the switch."""
+        super().__init__(coordinator, camera_id)
+        self._attr_unique_id = f"{camera_id}_intrusion_detection"
+
+    @property
+    @override
+    def available(self) -> bool:
+        """Return whether the camera reports an intrusion detection state."""
+        return (
+            super().available
+            and self._camera_id in self.coordinator.data
+            and self._camera_id in self.coordinator.intrusion_states
+        )
+
+    @property
+    @override
+    def is_on(self) -> bool | None:
+        """Return whether the intrusion detection is on."""
+        return self.coordinator.intrusion_states.get(self._camera_id)
+
+    @override
+    async def async_turn_on(self, **kwargs: Any) -> None:
+        """Turn the intrusion detection on."""
+        await self.coordinator.async_set_intrusion_detection(self._camera_id, True)
+
+    @override
+    async def async_turn_off(self, **kwargs: Any) -> None:
+        """Turn the intrusion detection off."""
+        await self.coordinator.async_set_intrusion_detection(self._camera_id, False)

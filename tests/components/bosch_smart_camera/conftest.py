@@ -6,7 +6,11 @@ from unittest.mock import AsyncMock, patch
 from bosch_shc_camera_client.actions import ActionResult
 from bosch_shc_camera_client.cameras import Camera, CameraModel
 from bosch_shc_camera_client.cloud import CloudPutResult
-from bosch_shc_camera_client.settings import AudioSettings, SettingWriteResult
+from bosch_shc_camera_client.settings import (
+    AudioSettings,
+    IntrusionDetectionConfig,
+    SettingWriteResult,
+)
 from bosch_shc_camera_client.states import (
     CameraAccountStates,
     FirmwareStatus,
@@ -133,6 +137,30 @@ def mock_set_motion_enabled() -> Generator[AsyncMock]:
     """Mock the motion detection write of the library."""
     with patch(
         "bosch_shc_camera_client.client.set_motion_enabled",
+        autospec=True,
+        return_value=SettingWriteResult(status=204, response=None, sent=None),
+    ) as mock:
+        yield mock
+
+
+@pytest.fixture(autouse=True)
+def mock_get_intrusion_config() -> Generator[AsyncMock]:
+    """Mock the intrusion detection read of the library."""
+    with patch(
+        "homeassistant.components.bosch_smart_camera.coordinator."
+        "get_intrusion_detection_config",
+        autospec=True,
+        return_value=IntrusionDetectionConfig(None, 3, 5, {"enabled": False}),
+    ) as mock:
+        yield mock
+
+
+@pytest.fixture
+def mock_set_intrusion_config() -> Generator[AsyncMock]:
+    """Mock the intrusion detection write of the library."""
+    with patch(
+        "homeassistant.components.bosch_smart_camera.coordinator."
+        "set_intrusion_detection_config",
         autospec=True,
         return_value=SettingWriteResult(status=204, response=None, sent=None),
     ) as mock:

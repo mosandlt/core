@@ -11,7 +11,10 @@ from bosch_shc_camera_client.cameras import (
     CameraModel,
 )
 from bosch_shc_camera_client.cloud import CloudPutResult
-from bosch_shc_camera_client.settings import SettingWriteResult
+from bosch_shc_camera_client.settings import (
+    IntrusionDetectionConfig,
+    SettingWriteResult,
+)
 from bosch_shc_camera_client.states import CameraAccountStates, MotionSettings
 from freezegun.api import FrozenDateTimeFactory
 import pytest
@@ -39,6 +42,7 @@ pytestmark = pytest.mark.usefixtures("setup_credentials")
 ENTITY_ID = "switch.garden_privacy_mode"
 NOTIFICATIONS_ID = "switch.garden_notifications"
 MOTION_ID = "switch.garden_motion_detection"
+INTRUSION_ID = "switch.garden_intrusion_detection"
 PORCH_ID = "22222222-2222-2222-2222-222222222222"
 
 
@@ -844,3 +848,260 @@ async def test_removed_camera_is_logged_unreachable_again_after_return(
     await poll()
     assert hass.states.get("switch.porch_motion_detection").state == STATE_UNAVAILABLE
     assert caplog.text.count("The motion detection of Porch is unreachable") == 2
+
+
+def _intrusion(enabled: object) -> IntrusionDetectionConfig:
+    """Return an intrusion detection config with the given enabled value."""
+    return IntrusionDetectionConfig(None, 3, 5, {"enabled": enabled})
+
+
+async def test_intrusion_detection_switch(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_get_intrusion_config: AsyncMock,
+    entity_registry: er.EntityRegistry,
+) -> None:
+    """Test the intrusion detection switch reflects the polled config."""
+    mock_get_intrusion_config.return_value = _intrusion(True)
+    await setup_integration(hass, mock_config_entry)
+
+    assert hass.states.get(INTRUSION_ID).state == STATE_ON
+    entry = entity_registry.async_get(INTRUSION_ID)
+    assert entry.unique_id == f"{CAMERA_ID}_intrusion_detection"
+    assert entry.translation_key == "intrusion_detection"
+    assert entry.entity_category is EntityCategory.CONFIG
+
+
+async def test_intrusion_detection_unsupported_cameras(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_list_cameras: AsyncMock,
+    mock_account_states: AsyncMock,
+    mock_get_intrusion_config: AsyncMock,
+) -> None:
+    """Test only Gen2 cameras with a readable enabled flag get the switch."""
+    mock_list_cameras.return_value = [
+        Camera(PORCH_ID, "Porch", "INDOOR", CameraModel.INDOOR_360, "1"),
+        *CAMERAS,
+    ]
+    mock_account_states.return_value = {}
+    mock_get_intrusion_config.return_value = _intrusion(None)
+    await setup_integration(hass, mock_config_entry)
+
+    assert hass.states.get("switch.porch_intrusion_detection") is None
+    assert hass.states.get(INTRUSION_ID) is None
+    assert [call.args[2] for call in mock_get_intrusion_config.call_args_list] == [
+        CAMERA_ID
+    ]
+
+
+@pytest.mark.parametrize(
+    ("service", "enabled", "state"),
+    [
+        (SwitchService.TURN_ON, True, STATE_ON),
+        (SwitchService.TURN_OFF, False, STATE_OFF),
+    ],
+)
+async def test_set_intrusion_detection(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_set_intrusion_config: AsyncMock,
+    mock_get_intrusion_config: AsyncMock,
+    service: str,
+    enabled: bool,
+    state: str,
+) -> None:
+    """Test switching the intrusion detection writes to the cloud."""
+    mock_get_intrusion_config.return_value = _intrusion(not enabled)
+    await setup_integration(hass, mock_config_entry)
+
+    await hass.services.async_call(
+        SWITCH_DOMAIN, service, {TargetKey.ENTITY_ID: INTRUSION_ID}, blocking=True
+    )
+
+    assert mock_set_intrusion_config.call_args.args[2:] == (
+        CAMERA_ID,
+        {"enabled": enabled},
+    )
+    assert hass.states.get(INTRUSION_ID).state == state
+
+
+@pytest.mark.parametrize(
+    "error", [BoschCameraConnectionError("down"), BoschCameraInvalidResponseError("x")]
+)
+async def test_set_intrusion_detection_failure(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_set_intrusion_config: AsyncMock,
+    error: Exception,
+) -> None:
+    """Test a failed write raises a translated error and keeps the state."""
+    await setup_integration(hass, mock_config_entry)
+    mock_set_intrusion_config.side_effect = error
+
+    with pytest.raises(HomeAssistantError) as err:
+        await hass.services.async_call(
+            SWITCH_DOMAIN,
+            SwitchService.TURN_ON,
+            {TargetKey.ENTITY_ID: INTRUSION_ID},
+            blocking=True,
+        )
+
+    assert err.value.translation_key == "intrusion_detection_failed"
+    assert hass.states.get(INTRUSION_ID).state == STATE_OFF
+
+
+async def test_set_intrusion_detection_auth_error(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_set_intrusion_config: AsyncMock,
+) -> None:
+    """Test a rejected token while writing starts the reauthentication flow."""
+    await setup_integration(hass, mock_config_entry)
+    mock_set_intrusion_config.side_effect = BoschCameraAuthError("denied")
+
+    with pytest.raises(HomeAssistantError) as err:
+        await hass.services.async_call(
+            SWITCH_DOMAIN,
+            SwitchService.TURN_ON,
+            {TargetKey.ENTITY_ID: INTRUSION_ID},
+            blocking=True,
+        )
+    await hass.async_block_till_done()
+
+    assert err.value.translation_key == "auth_failed"
+    assert hass.config_entries.flow.async_progress()[0]["context"]["source"] == (
+        "reauth"
+    )
+
+
+async def test_intrusion_poll_auth_error(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_get_intrusion_config: AsyncMock,
+) -> None:
+    """Test a rejected token while polling starts the reauthentication flow."""
+    mock_get_intrusion_config.side_effect = BoschCameraAuthError("denied")
+    await setup_integration(hass, mock_config_entry)
+
+    assert mock_config_entry.state is ConfigEntryState.SETUP_ERROR
+    assert hass.config_entries.flow.async_progress()[0]["context"]["source"] == (
+        "reauth"
+    )
+
+
+async def test_intrusion_poll_failure_isolated(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_get_intrusion_config: AsyncMock,
+    caplog: pytest.LogCaptureFixture,
+    freezer: FrozenDateTimeFactory,
+) -> None:
+    """Test an unreadable camera is unavailable, logged once, and recovers."""
+    await setup_integration(hass, mock_config_entry)
+    mock_get_intrusion_config.side_effect = BoschCameraConnectionError("down")
+
+    for _ in range(2):
+        freezer.tick(SCAN_INTERVAL)
+        async_fire_time_changed(hass)
+        await hass.async_block_till_done()
+        assert hass.states.get(ENTITY_ID).state == STATE_OFF
+        assert hass.states.get(INTRUSION_ID).state == STATE_UNAVAILABLE
+    assert caplog.text.count("intrusion detection of Garden is unreachable") == 1
+
+    mock_get_intrusion_config.side_effect = None
+    mock_get_intrusion_config.return_value = _intrusion(True)
+    freezer.tick(SCAN_INTERVAL)
+    async_fire_time_changed(hass)
+    await hass.async_block_till_done()
+
+    assert hass.states.get(INTRUSION_ID).state == STATE_ON
+    assert "intrusion detection of Garden is reachable again" in caplog.text
+
+
+async def test_intrusion_poll_during_write_keeps_written_state(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_set_intrusion_config: AsyncMock,
+    mock_get_intrusion_config: AsyncMock,
+    freezer: FrozenDateTimeFactory,
+) -> None:
+    """Test a poll that started before a write does not undo it."""
+    await setup_integration(hass, mock_config_entry)
+    release = asyncio.Event()
+
+    async def slow_config(*args: object, **kwargs: object) -> IntrusionDetectionConfig:
+        await release.wait()
+        return _intrusion(False)
+
+    mock_get_intrusion_config.side_effect = slow_config
+    freezer.tick(SCAN_INTERVAL)
+    async_fire_time_changed(hass)
+    await asyncio.sleep(0)
+
+    await hass.services.async_call(
+        SWITCH_DOMAIN,
+        SwitchService.TURN_ON,
+        {TargetKey.ENTITY_ID: INTRUSION_ID},
+        blocking=True,
+    )
+    release.set()
+    await hass.async_block_till_done()
+    assert hass.states.get(INTRUSION_ID).state == STATE_ON
+
+    # The camera may revert the write, so the next poll wins.
+    mock_get_intrusion_config.side_effect = None
+    mock_get_intrusion_config.return_value = _intrusion(False)
+    freezer.tick(SCAN_INTERVAL)
+    async_fire_time_changed(hass)
+    await hass.async_block_till_done()
+    assert hass.states.get(INTRUSION_ID).state == STATE_OFF
+
+
+async def test_intrusion_camera_removed_during_write(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_set_intrusion_config: AsyncMock,
+    mock_list_cameras: AsyncMock,
+    mock_account_states: AsyncMock,
+    freezer: FrozenDateTimeFactory,
+) -> None:
+    """Test a write that finishes after the camera was removed does not fail."""
+    await setup_integration(hass, mock_config_entry)
+
+    async def remove_then_ok(*args: object, **kwargs: object) -> SettingWriteResult:
+        mock_list_cameras.return_value = []
+        mock_account_states.return_value = {}
+        freezer.tick(SCAN_INTERVAL)
+        async_fire_time_changed(hass)
+        await hass.async_block_till_done()
+        return SettingWriteResult(204, None, None)
+
+    mock_set_intrusion_config.side_effect = remove_then_ok
+    await hass.services.async_call(
+        SWITCH_DOMAIN,
+        SwitchService.TURN_ON,
+        {TargetKey.ENTITY_ID: INTRUSION_ID},
+        blocking=True,
+    )
+
+    assert hass.states.get(INTRUSION_ID) is None
+
+
+async def test_intrusion_entity_added_after_first_poll_failed(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_get_intrusion_config: AsyncMock,
+    freezer: FrozenDateTimeFactory,
+) -> None:
+    """Test the switch appears once a later poll reads the config."""
+    mock_get_intrusion_config.side_effect = BoschCameraConnectionError("down")
+    await setup_integration(hass, mock_config_entry)
+    assert hass.states.get(INTRUSION_ID) is None
+
+    mock_get_intrusion_config.side_effect = None
+    freezer.tick(SCAN_INTERVAL)
+    async_fire_time_changed(hass)
+    await hass.async_block_till_done()
+
+    assert hass.states.get(INTRUSION_ID).state == STATE_OFF

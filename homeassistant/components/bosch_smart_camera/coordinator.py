@@ -18,7 +18,11 @@ from bosch_shc_camera_client.cameras import (
 )
 from bosch_shc_camera_client.client import BoschCameraClient
 from bosch_shc_camera_client.cloud import cloud_set_camera_light
-from bosch_shc_camera_client.settings import AudioSettings
+from bosch_shc_camera_client.settings import (
+    AudioSettings,
+    get_intrusion_detection_config,
+    set_intrusion_detection_config,
+)
 from bosch_shc_camera_client.states import (
     CameraAccountStates,
     FirmwareStatus,
@@ -56,6 +60,9 @@ WIFI_SCAN_INTERVAL = timedelta(minutes=10)
 # Dashboards request the image often, but the latest event rarely changes.
 SNAPSHOT_TTL = 60
 
+# Only the second generation has the intrusion detection.
+GEN2_MODELS = (CameraModel.EYES_OUTDOOR_II, CameraModel.EYES_INDOOR_II)
+
 type BoschCameraConfigEntry = ConfigEntry[BoschCameraCoordinator]
 
 
@@ -90,6 +97,9 @@ class BoschCameraCoordinator(DataUpdateCoordinator[dict[str, Camera]]):
         self.motion_states: dict[str, bool] = {}
         self._motion_writes: defaultdict[str, int] = defaultdict(int)
         self._motion_unreachable: set[str] = set()
+        self.intrusion_states: dict[str, bool] = {}
+        self._intrusion_writes: defaultdict[str, int] = defaultdict(int)
+        self._intrusion_unreachable: set[str] = set()
         self._snapshots: dict[str, tuple[float, bytes | None]] = {}
         self._snapshot_locks: defaultdict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
 
@@ -151,6 +161,7 @@ class BoschCameraCoordinator(DataUpdateCoordinator[dict[str, Camera]]):
         await self._async_update_audio_settings(cameras)
         await self._async_update_light_states(cameras)
         await self._async_update_motion_states(cameras)
+        await self._async_update_intrusion_states(cameras)
         for camera_id in self._snapshots.keys() - data.keys():
             del self._snapshots[camera_id]
             self._snapshot_locks.pop(camera_id, None)
@@ -200,6 +211,59 @@ class BoschCameraCoordinator(DataUpdateCoordinator[dict[str, Camera]]):
             if enabled is not None:
                 states[camera_id] = enabled
         self.motion_states = states
+
+    async def _async_update_intrusion_states(self, cameras: list[Camera]) -> None:
+        """Poll the intrusion detection of each Gen2 camera, isolating failures."""
+        # Forget removed cameras so a camera that comes back is logged again.
+        listed = {camera.id for camera in cameras}
+        self._intrusion_unreachable &= listed
+        for camera_id in self._intrusion_writes.keys() - listed:
+            del self._intrusion_writes[camera_id]
+        polled: dict[str, tuple[int, bool | None]] = {}
+        for camera in cameras:
+            if camera.model not in GEN2_MODELS:
+                continue
+            writes = self._intrusion_writes[camera.id]
+            try:
+                config = await get_intrusion_detection_config(
+                    async_get_clientsession(self.hass),
+                    await self._async_get_token(),
+                    camera.id,
+                )
+            except BoschCameraAuthError as err:
+                raise ConfigEntryAuthFailed(
+                    translation_domain=DOMAIN, translation_key="auth_failed"
+                ) from err
+            except BoschCameraConnectionError, BoschCameraInvalidResponseError:
+                if camera.id not in self._intrusion_unreachable:
+                    self._intrusion_unreachable.add(camera.id)
+                    _LOGGER.info(
+                        "The intrusion detection of %s is unreachable", camera.title
+                    )
+                _LOGGER.debug(
+                    "Unable to read the intrusion detection of a camera",
+                    exc_info=True,
+                )
+                enabled = None
+            else:
+                if camera.id in self._intrusion_unreachable:
+                    self._intrusion_unreachable.discard(camera.id)
+                    _LOGGER.info(
+                        "The intrusion detection of %s is reachable again",
+                        camera.title,
+                    )
+                value = config.raw.get("enabled")
+                enabled = value if isinstance(value, bool) else None
+            polled[camera.id] = (writes, enabled)
+        # A write that finished while polling outdates the polled state, also
+        # for cameras polled before the write.
+        states: dict[str, bool] = {}
+        for camera_id, (writes, enabled) in polled.items():
+            if writes != self._intrusion_writes[camera_id]:
+                enabled = self.intrusion_states.get(camera_id)
+            if enabled is not None:
+                states[camera_id] = enabled
+        self.intrusion_states = states
 
     async def async_get_snapshot(self, camera_id: str) -> bytes | None:
         """Return the image of the camera's latest event, cached briefly."""
@@ -460,6 +524,33 @@ class BoschCameraCoordinator(DataUpdateCoordinator[dict[str, Camera]]):
         # The camera may revert the write within a second, so the next poll wins.
         self._motion_writes[camera_id] += 1
         self.motion_states[camera_id] = enabled
+        self.async_update_listeners()
+
+    async def async_set_intrusion_detection(
+        self, camera_id: str, enabled: bool
+    ) -> None:
+        """Switch the intrusion detection of a camera and update the cached state."""
+        try:
+            await set_intrusion_detection_config(
+                async_get_clientsession(self.hass),
+                await self._async_get_token(),
+                camera_id,
+                {"enabled": enabled},
+            )
+        except BoschCameraAuthError as err:
+            self.config_entry.async_start_reauth_if_available(self.hass)
+            raise HomeAssistantError(
+                translation_domain=DOMAIN, translation_key="auth_failed"
+            ) from err
+        except (BoschCameraConnectionError, BoschCameraInvalidResponseError) as err:
+            raise HomeAssistantError(
+                translation_domain=DOMAIN, translation_key="intrusion_detection_failed"
+            ) from err
+        # The camera may have been removed while the write was running.
+        if camera_id not in self.data:
+            return
+        self._intrusion_writes[camera_id] += 1
+        self.intrusion_states[camera_id] = enabled
         self.async_update_listeners()
 
     async def async_get_access_token(self) -> str:

@@ -38,6 +38,9 @@
       }
     },
     "switch": {
+      "intrusion_detection": {
+        "name": "Intrusion detection"
+      },
       "motion_detection": {
         "name": "Motion detection"
       },
@@ -60,6 +63,9 @@
     },
     "cannot_connect": {
       "message": "Unable to fetch the cameras from Bosch."
+    },
+    "intrusion_detection_failed": {
+      "message": "Unable to change the intrusion detection at Bosch."
     },
     "invalid_speaker_level": {
       "message": "The speaker level must be a number between 0 and 100."
