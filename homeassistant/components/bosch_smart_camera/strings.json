@@ -28,6 +28,9 @@
       }
     },
     "number": {
+      "lens_elevation": {
+        "name": "Lens elevation"
+      },
       "speaker_level": {
         "name": "Speaker level"
       }
@@ -61,8 +64,14 @@
     "cannot_connect": {
       "message": "Unable to fetch the cameras from Bosch."
     },
+    "invalid_lens_elevation": {
+      "message": "The lens elevation must be a number between 0.5 and 5 meters."
+    },
     "invalid_speaker_level": {
       "message": "The speaker level must be a number between 0 and 100."
+    },
+    "lens_elevation_failed": {
+      "message": "Unable to change the lens elevation at Bosch."
     },
     "light_failed": {
       "message": "Unable to switch the camera light."

@@ -18,7 +18,11 @@ from bosch_shc_camera_client.cameras import (
 )
 from bosch_shc_camera_client.client import BoschCameraClient
 from bosch_shc_camera_client.cloud import cloud_set_camera_light
-from bosch_shc_camera_client.settings import AudioSettings
+from bosch_shc_camera_client.settings import (
+    AudioSettings,
+    get_lens_elevation,
+    set_lens_elevation,
+)
 from bosch_shc_camera_client.states import (
     CameraAccountStates,
     FirmwareStatus,
@@ -87,6 +91,9 @@ class BoschCameraCoordinator(DataUpdateCoordinator[dict[str, Camera]]):
         self.audio_settings: dict[str, AudioSettings] = {}
         self._audio_writes: defaultdict[str, int] = defaultdict(int)
         self._audio_unreachable: set[str] = set()
+        self.lens_elevations: dict[str, float] = {}
+        self._lens_writes: defaultdict[str, int] = defaultdict(int)
+        self._lens_unreachable: set[str] = set()
         self.motion_states: dict[str, bool] = {}
         self._motion_writes: defaultdict[str, int] = defaultdict(int)
         self._motion_unreachable: set[str] = set()
@@ -149,6 +156,7 @@ class BoschCameraCoordinator(DataUpdateCoordinator[dict[str, Camera]]):
         }
         data = {camera.id: camera for camera in cameras}
         await self._async_update_audio_settings(cameras)
+        await self._async_update_lens_elevations(cameras)
         await self._async_update_light_states(cameras)
         await self._async_update_motion_states(cameras)
         for camera_id in self._snapshots.keys() - data.keys():
@@ -373,6 +381,76 @@ class BoschCameraCoordinator(DataUpdateCoordinator[dict[str, Camera]]):
             None, None, None, {}
         )
         self.audio_settings[camera_id] = replace(known, speaker_level=level)
+        self.async_update_listeners()
+
+    async def _async_update_lens_elevations(self, cameras: list[Camera]) -> None:
+        """Poll the lens elevation of each camera, isolating failures."""
+        # Forget removed cameras so a camera that comes back is logged again.
+        listed = {camera.id for camera in cameras}
+        self._lens_unreachable &= listed
+        for camera_id in self._lens_writes.keys() - listed:
+            del self._lens_writes[camera_id]
+        polled: dict[str, tuple[int, float | None]] = {}
+        for camera in cameras:
+            writes = self._lens_writes[camera.id]
+            try:
+                elevation = await get_lens_elevation(
+                    async_get_clientsession(self.hass),
+                    await self._async_get_token(),
+                    camera.id,
+                )
+            except BoschCameraAuthError as err:
+                raise ConfigEntryAuthFailed(
+                    translation_domain=DOMAIN, translation_key="auth_failed"
+                ) from err
+            except BoschCameraConnectionError, BoschCameraInvalidResponseError:
+                if camera.id not in self._lens_unreachable:
+                    self._lens_unreachable.add(camera.id)
+                    _LOGGER.info(
+                        "The lens elevation of %s is unreachable", camera.title
+                    )
+                _LOGGER.debug("Unable to read the lens elevation", exc_info=True)
+                elevation = None
+            else:
+                if camera.id in self._lens_unreachable:
+                    self._lens_unreachable.discard(camera.id)
+                    _LOGGER.info(
+                        "The lens elevation of %s is reachable again", camera.title
+                    )
+            polled[camera.id] = (writes, elevation)
+        # A write that finished while polling makes the polled value outdated,
+        # also for cameras polled before the write.
+        current: dict[str, float] = {}
+        for camera_id, (writes, elevation) in polled.items():
+            if writes != self._lens_writes[camera_id]:
+                elevation = self.lens_elevations.get(camera_id)
+            if elevation is not None:
+                current[camera_id] = elevation
+        self.lens_elevations = current
+
+    async def async_set_lens_elevation(self, camera_id: str, elevation: float) -> None:
+        """Set the lens elevation of a camera and update the cached value."""
+        try:
+            await set_lens_elevation(
+                async_get_clientsession(self.hass),
+                await self._async_get_token(),
+                camera_id,
+                elevation,
+            )
+        except BoschCameraAuthError as err:
+            self.config_entry.async_start_reauth_if_available(self.hass)
+            raise HomeAssistantError(
+                translation_domain=DOMAIN, translation_key="auth_failed"
+            ) from err
+        except (BoschCameraConnectionError, BoschCameraInvalidResponseError) as err:
+            raise HomeAssistantError(
+                translation_domain=DOMAIN, translation_key="lens_elevation_failed"
+            ) from err
+        # The camera may have been removed while the write was running.
+        if camera_id not in self.data:
+            return
+        self._lens_writes[camera_id] += 1
+        self.lens_elevations[camera_id] = round(elevation, 2)
         self.async_update_listeners()
 
     async def async_set_privacy_mode(self, camera_id: str, enabled: bool) -> None:

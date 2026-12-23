@@ -401,3 +401,198 @@ async def test_removed_camera_is_logged_again_when_it_returns(
     mock_list_cameras.return_value = both
     await _poll(hass, freezer)
     assert caplog.text.count(message) == 2
+
+
+LENS_ENTITY_ID = "number.garden_lens_elevation"
+
+
+async def _set_lens(hass: HomeAssistant, value: float) -> None:
+    await hass.services.async_call(
+        NUMBER_DOMAIN,
+        NumberService.SET_VALUE,
+        {TargetKey.ENTITY_ID: LENS_ENTITY_ID, NumberServiceArgument.VALUE: value},
+        blocking=True,
+    )
+
+
+async def test_lens_elevation(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    entity_registry: er.EntityRegistry,
+) -> None:
+    """Test the number reflects the lens elevation."""
+    await setup_integration(hass, mock_config_entry)
+
+    state = hass.states.get(LENS_ENTITY_ID)
+    assert state.state == "2.0"
+    assert state.attributes["min"] == 0.5
+    assert state.attributes["max"] == 5.0
+    assert state.attributes["step"] == 0.05
+    assert state.attributes["unit_of_measurement"] == "m"
+    entry = entity_registry.async_get(LENS_ENTITY_ID)
+    assert entry.unique_id == f"{CAMERA_ID}_lens_elevation"
+    assert entry.translation_key == "lens_elevation"
+    assert entry.entity_category is EntityCategory.CONFIG
+
+
+async def test_no_lens_elevation(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_get_lens_elevation: AsyncMock,
+) -> None:
+    """Test a camera without a lens elevation gets no number."""
+    mock_get_lens_elevation.return_value = None
+    await setup_integration(hass, mock_config_entry)
+
+    assert hass.states.get(LENS_ENTITY_ID) is None
+
+
+async def test_set_lens_elevation(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_set_lens_elevation: AsyncMock,
+) -> None:
+    """Test setting the elevation writes it and updates the state."""
+    await setup_integration(hass, mock_config_entry)
+
+    await _set_lens(hass, 3.05)
+
+    assert mock_set_lens_elevation.call_args.args[2] == CAMERA_ID
+    assert mock_set_lens_elevation.call_args.args[3] == 3.05
+    assert hass.states.get(LENS_ENTITY_ID).state == "3.05"
+
+
+@pytest.mark.parametrize(
+    ("error", "key"),
+    [
+        (BoschCameraInvalidResponseError("bad"), "lens_elevation_failed"),
+        (BoschCameraConnectionError("down"), "lens_elevation_failed"),
+        (BoschCameraAuthError("denied"), "auth_failed"),
+    ],
+)
+async def test_set_lens_elevation_failure(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_set_lens_elevation: AsyncMock,
+    error: Exception,
+    key: str,
+) -> None:
+    """Test a failing write raises and keeps the state."""
+    mock_set_lens_elevation.side_effect = error
+    await setup_integration(hass, mock_config_entry)
+
+    with pytest.raises(HomeAssistantError) as err:
+        await _set_lens(hass, 3)
+    await hass.async_block_till_done()
+
+    assert err.value.translation_key == key
+    assert hass.states.get(LENS_ENTITY_ID).state == "2.0"
+    flows = hass.config_entries.flow.async_progress()
+    assert len(flows) == (key == "auth_failed")
+
+
+async def test_set_lens_elevation_invalid(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_set_lens_elevation: AsyncMock,
+) -> None:
+    """Test a non-finite value is rejected before any write."""
+    await setup_integration(hass, mock_config_entry)
+
+    with pytest.raises(ServiceValidationError) as err:
+        await _set_lens(hass, math.nan)
+    assert err.value.translation_key == "invalid_lens_elevation"
+    mock_set_lens_elevation.assert_not_called()
+
+
+async def test_lens_poll_isolates_failures_and_logs_once(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_get_lens_elevation: AsyncMock,
+    freezer: FrozenDateTimeFactory,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Test an unreachable lens setting only affects its number and logs once."""
+    caplog.set_level(logging.INFO)
+    await setup_integration(hass, mock_config_entry)
+
+    mock_get_lens_elevation.side_effect = BoschCameraInvalidResponseError("bad")
+    await _poll(hass, freezer)
+    await _poll(hass, freezer)
+    assert hass.states.get(LENS_ENTITY_ID).state == STATE_UNAVAILABLE
+    assert hass.states.get(ENTITY_ID).state == "60"
+    assert caplog.text.count("The lens elevation of Garden is unreachable") == 1
+
+    mock_get_lens_elevation.side_effect = None
+    await _poll(hass, freezer)
+    assert hass.states.get(LENS_ENTITY_ID).state == "2.0"
+    assert caplog.text.count("The lens elevation of Garden is reachable again") == 1
+
+
+async def test_lens_poll_auth_error(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_get_lens_elevation: AsyncMock,
+    freezer: FrozenDateTimeFactory,
+) -> None:
+    """Test a rejected token during the poll starts the reauthentication."""
+    await setup_integration(hass, mock_config_entry)
+
+    mock_get_lens_elevation.side_effect = BoschCameraAuthError("denied")
+    await _poll(hass, freezer)
+
+    flows = hass.config_entries.flow.async_progress()
+    assert flows[0]["context"]["source"] == "reauth"
+
+
+async def test_lens_poll_during_write_keeps_written_value(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_set_lens_elevation: AsyncMock,
+    mock_get_lens_elevation: AsyncMock,
+    freezer: FrozenDateTimeFactory,
+) -> None:
+    """Test a poll that started before a write does not undo it."""
+    await setup_integration(hass, mock_config_entry)
+    release = asyncio.Event()
+
+    async def slow(*args: object, **kwargs: object) -> float:
+        await release.wait()
+        return 1.0
+
+    mock_get_lens_elevation.side_effect = slow
+    freezer.tick(SCAN_INTERVAL)
+    async_fire_time_changed(hass)
+    await asyncio.sleep(0)
+
+    await _set_lens(hass, 4)
+    release.set()
+    await hass.async_block_till_done()
+
+    assert hass.states.get(LENS_ENTITY_ID).state == "4.0"
+
+
+async def test_lens_camera_removed_during_write_and_returns(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_set_lens_elevation: AsyncMock,
+    mock_list_cameras: AsyncMock,
+    mock_account_states: AsyncMock,
+    freezer: FrozenDateTimeFactory,
+) -> None:
+    """Test a write finishing after removal does not fail; a returning camera is re-added."""
+    await setup_integration(hass, mock_config_entry)
+
+    async def remove_then_ok(*args: object, **kwargs: object) -> None:
+        mock_list_cameras.return_value = []
+        mock_account_states.return_value = {}
+        await _poll(hass, freezer)
+
+    mock_set_lens_elevation.side_effect = remove_then_ok
+    await _set_lens(hass, 4)
+    assert hass.states.get(LENS_ENTITY_ID) is None
+
+    mock_list_cameras.return_value = list(CAMERAS)
+    mock_account_states.return_value = {CAMERA_ID: CameraAccountStates(False, None)}
+    await _poll(hass, freezer)
+    assert hass.states.get(LENS_ENTITY_ID).state == "2.0"

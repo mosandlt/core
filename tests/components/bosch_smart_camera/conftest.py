@@ -179,3 +179,25 @@ async def setup_credentials(hass: HomeAssistant) -> None:
     await async_import_client_credential(
         hass, DOMAIN, ClientCredential("fake-client-id", "fake-client-secret")
     )
+
+
+@pytest.fixture(autouse=True)
+def mock_get_lens_elevation() -> Generator[AsyncMock]:
+    """Mock the lens elevation read of the library."""
+    with patch(
+        "homeassistant.components.bosch_smart_camera.coordinator.get_lens_elevation",
+        autospec=True,
+        return_value=2.0,
+    ) as mock:
+        yield mock
+
+
+@pytest.fixture
+def mock_set_lens_elevation() -> Generator[AsyncMock]:
+    """Mock the lens elevation write of the library."""
+    with patch(
+        "homeassistant.components.bosch_smart_camera.coordinator.set_lens_elevation",
+        autospec=True,
+        return_value=SettingWriteResult(204, None, None),
+    ) as mock:
+        yield mock
